@@ -1,0 +1,59 @@
+# Example Kubernetes deployment of blockproxy.
+#
+# Upstreams limit each client address. Replicas only add download capacity if
+# they leave the cluster from different addresses, so spread them over nodes
+# with their own public addresses (as below) or over clusters and regions.
+# Replicas behind one NAT gateway share one allowance.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: blockproxy
+  labels: {app: blockproxy}
+spec:
+  replicas: 4
+  selector:
+    matchLabels: {app: blockproxy}
+  template:
+    metadata:
+      labels: {app: blockproxy}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {app: blockproxy}
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: blockproxy
+          image: blockproxy:latest
+          env:
+            - {name: BLOCKPROXY_NETWORK, value: mainnet-v1.0}
+            - {name: BLOCKPROXY_PER_UPSTREAM, value: "4"}
+            # - name: BLOCKPROXY_TOKEN
+            #   valueFrom: {secretKeyRef: {name: blockproxy, key: token}}
+          ports:
+            - {name: http, containerPort: 8080}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+            limits: {memory: 2Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: blockproxy
+spec:
+  selector: {app: blockproxy}
+  ports:
+    - {name: http, port: 8080, targetPort: http}

@@ -107,6 +107,12 @@ type Local struct {
 	// For isolation, the node will create a subdirectory in this location, named by the genesis-id of the network.
 	// If not specified, the node will use the ColdDataDir.
 	BlockDBDir string `version[31]:""`
+
+	// BlockArchiveDir is an optional directory holding a block archive of this network, as written by algoarchive.
+	// The node only reads it. Blocks the block database no longer holds are served from the archive, and a
+	// non-Archival node does not delete a block before the archive holds it, so that it can serve the full block
+	// history while keeping only recent blocks itself. The archive may be shared by many nodes, for example over NFS.
+	BlockArchiveDir string `version[38]:""`
 	// CatchpointDir is an optional directory to store catchpoint files,
 	// except for the in-progress temp file, which will use the HotDataDir and is not separately configurable.
 	// For isolation, the node will create a subdirectory in this location, named by the genesis-id of the network.

@@ -140,6 +140,16 @@ func OpenLedger[T string | DirsAndPrefix](
 		dirs = ds
 	}
 
+	// The block archive is opened before anything else, so that a wrong
+	// archive is reported without touching the databases.
+	var cold *coldBlocks
+	if cfg.BlockArchiveDir != "" {
+		cold, err = openColdBlocks(cfg.BlockArchiveDir, genesisInitState.Block)
+		if err != nil {
+			return nil, fmt.Errorf("OpenLedger.openColdBlocks %v", err)
+		}
+	}
+
 	l := &Ledger{
 		log:                            log,
 		archival:                       cfg.Archival,
@@ -188,6 +198,7 @@ func OpenLedger[T string | DirsAndPrefix](
 	if err != nil {
 		return nil, err
 	}
+	l.blockQ.cold = cold
 
 	err = l.reloadLedger()
 	if err != nil {

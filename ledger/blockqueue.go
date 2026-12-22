@@ -19,6 +19,7 @@ package ledger
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -45,6 +46,12 @@ type blockQueue struct {
 
 	lastCommitted basics.Round
 	q             []blockEntry
+
+	// cold, if set, holds the blocks the block database has forgotten.
+	cold *coldBlocks
+	// coldNext is a lower bound of the first round cold has no block for.
+	// It is only used by the syncer.
+	coldNext basics.Round
 
 	mu      deadlock.Mutex
 	cond    *sync.Cond
@@ -180,6 +187,7 @@ func (bq *blockQueue) syncer() {
 					minToSave = basics.AddSaturate(earliest, maxDeletionBatchSize)
 				}
 			}
+			minToSave = bq.heldByCold(minToSave)
 
 			bfstart := time.Now()
 			ledgerSyncBlockforgetCount.Inc(nil)
@@ -194,6 +202,34 @@ func (bq *blockQueue) syncer() {
 			bq.mu.Lock()
 		}
 	}
+}
+
+// heldByCold lowers minToSave to the first round the block archive does not
+// hold, so that a block is only forgotten once it can be read from there.
+func (bq *blockQueue) heldByCold(minToSave basics.Round) basics.Round {
+	if bq.cold == nil || minToSave <= bq.coldNext {
+		return minToSave
+	}
+	next, err := bq.cold.next()
+	if err != nil {
+		bq.l.log.Warnf("blockQueue.syncer: block archive: %v; keeping blocks from round %d", err, bq.coldNext)
+		return bq.coldNext
+	}
+	bq.coldNext = next
+	if minToSave > next {
+		return next
+	}
+	return minToSave
+}
+
+// fromCold reports whether a read of committed round r that the block
+// database answered with err should be answered by the block archive.
+func (bq *blockQueue) fromCold(err error) bool {
+	if bq.cold == nil {
+		return false
+	}
+	var noEntry ledgercore.ErrNoEntry
+	return errors.As(err, &noEntry)
 }
 
 func (bq *blockQueue) waitCommit(r basics.Round) {
@@ -302,6 +338,9 @@ func (bq *blockQueue) getBlock(r basics.Round) (blk bookkeeping.Block, err error
 		blk, err0 = blockdb.BlockGet(tx, r)
 		return err0
 	})
+	if bq.fromCold(err) {
+		blk, err = bq.cold.block(r)
+	}
 	ledgerGetblockMicros.AddMicrosecondsSince(start, nil)
 	err = updateErrNoEntry(err, lastCommitted, latest)
 	return
@@ -324,6 +363,11 @@ func (bq *blockQueue) getBlockHdr(r basics.Round) (hdr bookkeeping.BlockHeader, 
 		hdr, err0 = blockdb.BlockGetHdr(tx, r)
 		return err0
 	})
+	if bq.fromCold(err) {
+		var blk bookkeeping.Block
+		blk, err = bq.cold.block(r)
+		hdr = blk.BlockHeader
+	}
 	ledgerGetblockhdrMicros.AddMicrosecondsSince(start, nil)
 	err = updateErrNoEntry(err, lastCommitted, latest)
 	return
@@ -350,6 +394,9 @@ func (bq *blockQueue) getEncodedBlockCert(r basics.Round) (blk []byte, cert []by
 		blk, cert, err0 = blockdb.BlockGetEncodedCert(tx, r)
 		return err0
 	})
+	if bq.fromCold(err) {
+		blk, cert, err = bq.cold.encodedBlockCert(r)
+	}
 	ledgerGeteblockcertMicros.AddMicrosecondsSince(start, nil)
 	err = updateErrNoEntry(err, lastCommitted, latest)
 	return
@@ -372,6 +419,9 @@ func (bq *blockQueue) getBlockCert(r basics.Round) (blk bookkeeping.Block, cert 
 		blk, cert, err0 = blockdb.BlockGetCert(tx, r)
 		return err0
 	})
+	if bq.fromCold(err) {
+		blk, cert, err = bq.cold.blockCert(r)
+	}
 	ledgerGetblockcertMicros.AddMicrosecondsSince(start, nil)
 	err = updateErrNoEntry(err, lastCommitted, latest)
 	return

@@ -1,0 +1,22 @@
+// Deploys the proxy as a Cloudflare Worker: npx wrangler deploy
+{
+  "name": "blockproxy",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "vars": {
+    "BLOCKPROXY_NETWORK": "mainnet-v1.0",
+    // Hosts with full history that are not in the _archive._tcp DNS records:
+    // one relay, and four archival nodes announced only on the p2p network.
+    // Workers refuse to fetch bare IP addresses, and those four have no DNS
+    // names, so they are named through the sslip.io wildcard DNS service
+    // (a-b-c-d.sslip.io resolves to a.b.c.d). Replace these with A records
+    // in a zone we control before relying on them.
+    "BLOCKPROXY_EXTRA_UPSTREAMS": "r-1a.algorand-mainnet.network:4160,204-16-244-18.sslip.io:4160,204-16-244-69.sslip.io:4160,74-118-139-184.sslip.io:4160,67-209-54-131.sslip.io:4160",
+    // Upstream requests per client request. The Workers free plan allows 50
+    // subrequests per request; on the paid plan this can be removed.
+    "BLOCKPROXY_BUDGET": "45"
+  }
+  // Set a token with: npx wrangler secret put BLOCKPROXY_TOKEN
+}

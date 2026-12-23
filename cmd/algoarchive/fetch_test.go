@@ -32,7 +32,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/algorand/go-algorand/agreement"
 	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/data/bookkeeping"
 	"github.com/algorand/go-algorand/ledger/store/blockarchive"
 	"github.com/algorand/go-algorand/protocol"
 	"github.com/algorand/go-algorand/rpcs"
@@ -67,6 +69,29 @@ func servePeer(t *testing.T, chain []testEntry, busyEvery int64) (string, *atomi
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return strings.TrimPrefix(srv.URL, "http://"), &served
+}
+
+func serveTrustedNode(t *testing.T, chain []testEntry, token string) string {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/blocks/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Algo-API-Token") != token || r.URL.Query().Get("format") != "msgpack" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		round, err := strconv.ParseUint(strings.TrimPrefix(r.URL.Path, "/v2/blocks/"), 10, 64)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if round >= uint64(len(chain)) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write(protocol.Encode(&rpcs.EncodedBlockCert{Block: chain[round].block, Certificate: chain[round].cert}))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv.URL
 }
 
 // anchoredArchive returns an archive holding the first 20 rounds of chain,
@@ -158,6 +183,57 @@ func TestFetchRejectsFork(t *testing.T) {
 	require.Equal(t, 8+stats.rejected, stats.fetched)
 	require.EqualValues(t, 100, stats.next)
 	requireChain(t, a, chain, 100)
+}
+
+func TestFetchRejectsSegmentThatDiffersFromTrustedNode(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	chain := makeChain(t, 100, 0)
+	fork := append([]testEntry(nil), chain[:21]...)
+	forkBlock := bookkeeping.MakeBlock(fork[20].block.BlockHeader)
+	forkBlock.TimeStamp++
+	commit, err := forkBlock.PaysetCommit()
+	require.NoError(t, err)
+	forkBlock.TxnCommitments = commit
+	forkCert := agreement.Certificate{Round: forkBlock.Round()}
+	forkCert.Proposal.BlockDigest = forkBlock.Digest()
+	fork = append(fork, testEntry{block: forkBlock, cert: forkCert})
+	fork = extendChain(t, fork, len(chain))
+
+	a, dir := anchoredArchive(t, chain)
+	peer, _ := servePeer(t, fork, 0)
+	trustedURL := serveTrustedNode(t, chain, "node-secret")
+	trusted, err := newTrustedNode(trustedURL, "node-secret")
+	require.NoError(t, err)
+
+	stats, err := fetchWithTrustedNode(context.Background(), a, dir, []string{peer}, 0, 30, 1, 1, 0, 1, 0, 1, trusted, nil)
+	require.ErrorIs(t, err, errTrustedHashMismatch)
+	require.Positive(t, stats.rejected)
+	require.Zero(t, stats.promoted)
+	require.EqualValues(t, 20, stats.next)
+	next, err := a.NextRound()
+	require.NoError(t, err)
+	require.EqualValues(t, 20, next)
+	entries, err := os.ReadDir(filepath.Join(dir, stagingDir))
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+func TestTrustedNodeBehindWaitsUntilCanceled(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
+	node, err := newTrustedNode(server.URL, "")
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err = node.checkBlockHash(ctx, 10, bookkeeping.BlockHash{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 // TestFetchShards runs the two halves of a split download one after the
@@ -264,7 +340,7 @@ func TestFetchRetriesInvalidBlockFromAnotherPeer(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if rnd == 20 {
+		if rnd >= 20 && rnd < 30 {
 			badRequests.Add(1)
 			wrong := (rnd + 1) % uint64(len(chain))
 			_, _ = w.Write(protocol.Encode(&rpcs.EncodedBlockCert{Block: chain[wrong].block, Certificate: chain[rnd].cert}))

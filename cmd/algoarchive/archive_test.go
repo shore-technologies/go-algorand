@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -71,7 +72,11 @@ func extendChain(t *testing.T, chain []testEntry, n int) []testEntry {
 
 // makeBlockDB writes chain to a new block database, the way a node would.
 func makeBlockDB(t *testing.T, chain []testEntry) db.Accessor {
-	wdb, err := db.MakeAccessor(filepath.Join(t.TempDir(), "ledger.block.sqlite"), false, false)
+	return makeBlockDBAt(t, filepath.Join(t.TempDir(), "ledger.block.sqlite"), chain)
+}
+
+func makeBlockDBAt(t *testing.T, path string, chain []testEntry) db.Accessor {
+	wdb, err := db.MakeAccessor(path, false, false)
 	require.NoError(t, err)
 	t.Cleanup(wdb.Close)
 	err = wdb.Atomic(func(ctx context.Context, tx *sql.Tx) error {
@@ -87,6 +92,70 @@ func makeBlockDB(t *testing.T, chain []testEntry) db.Accessor {
 	})
 	require.NoError(t, err)
 	return wdb
+}
+
+func writeGenesisFile(t *testing.T, genesis bookkeeping.Genesis) string {
+	path := filepath.Join(t.TempDir(), "genesis.json")
+	require.NoError(t, os.WriteFile(path, protocol.EncodeJSON(genesis), 0600))
+	return path
+}
+
+func TestVerifyBlockDBGenesis(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	genesis := bookkeeping.Genesis{
+		Network:  "testnet",
+		SchemaID: "v1",
+		Proto:    protocol.ConsensusCurrentVersion,
+	}
+	block := bookkeeping.Block{BlockHeader: bookkeeping.BlockHeader{
+		Round:           0,
+		GenesisID:       genesis.ID(),
+		GenesisHash:     genesis.Hash(),
+		CurrentProtocol: genesis.Proto,
+	}}
+	chain := extendChain(t, []testEntry{{block: block}}, 25)
+	dbPath := filepath.Join(t.TempDir(), "ledger.block.sqlite")
+	source := makeBlockDBAt(t, dbPath, chain)
+
+	got, err := verifyBlockDBGenesis(source, writeGenesisFile(t, genesis), genesis.ID())
+	require.NoError(t, err)
+	require.Equal(t, genesis.ID(), got)
+
+	wrongHash := genesis
+	wrongHash.Timestamp++
+	_, err = verifyBlockDBGenesis(source, writeGenesisFile(t, wrongHash), genesis.ID())
+	require.ErrorContains(t, err, "genesis block hash")
+
+	wrongID := genesis
+	wrongID.SchemaID = "other"
+	_, err = verifyBlockDBGenesis(source, writeGenesisFile(t, wrongID), genesis.ID())
+	require.ErrorContains(t, err, "genesis file belongs to network")
+}
+
+func TestImportDBReadOnlySource(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	chain := makeChain(t, 25, 0)
+	dbPath := filepath.Join(t.TempDir(), "ledger.block.sqlite")
+	writable := makeBlockDBAt(t, dbPath, chain)
+	readonly, err := db.MakeAccessor(dbPath, true, false)
+	require.NoError(t, err)
+	defer readonly.Close()
+
+	stats, err := importDB(blockarchive.NewFSStore(t.TempDir()), readonly, "testnet", testSegRounds, 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, 2, stats.newSegments)
+
+	var latest basics.Round
+	require.NoError(t, writable.Atomic(func(ctx context.Context, tx *sql.Tx) error {
+		var getErr error
+		latest, getErr = blockdb.BlockLatest(tx)
+		return getErr
+	}))
+	require.Equal(t, basics.Round(24), latest)
 }
 
 func forgetBefore(t *testing.T, wdb db.Accessor, rnd basics.Round) {

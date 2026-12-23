@@ -40,11 +40,13 @@ import (
 )
 
 var (
-	archiveDir    string
-	consensusDir  string
-	network       string
-	segmentRounds uint64
-	startRound    uint64
+	archiveDir     string
+	consensusDir   string
+	network        string
+	segmentRounds  uint64
+	startRound     uint64
+	genesisFile    string
+	readOnlySource bool
 
 	peerAddrs        []string
 	bootstrapDomains []string
@@ -55,6 +57,9 @@ var (
 	peerRate         int
 	bufferMB         int
 	shardSpec        string
+	trustedNodeURL   string
+	trustedNodeToken string
+	metricsListen    string
 )
 
 var rootCmd = &cobra.Command{
@@ -80,24 +85,30 @@ var importCmd = &cobra.Command{
 	Short: "Add the blocks and certificates of a block database to the archive",
 	Long: `Add the blocks and certificates of a block database to the archive.
 
-The node owning the database must be stopped. Every block is checked against
-the hash of its predecessor before it is stored. Blocks the archive already
-holds are compared, and certificates it does not hold yet are added, so
-importing the databases of several nodes collects all of their certificates.
-Only whole segments are imported; the newest rounds of the database that do not
-fill a segment are left out.`,
+By default, the node owning the database must be stopped. --read-only-source
+opens a live SQLite database without writing to it. If --genesis-file is set,
+the source must contain round zero and its genesis ID and hash must match the
+file. Every block is checked against the hash of its predecessor before it is
+stored. Blocks the archive already holds are compared, and missing certificates
+are added. Only whole segments are imported; the newest rounds that do not fill
+a segment are left out.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if _, err := os.Stat(args[0]); err != nil {
 			return err
 		}
-		// Opened for writing so that SQLite can apply a write-ahead log
-		// left behind by a node that did not shut down cleanly.
-		src, err := db.MakeAccessor(args[0], false, false)
+		src, err := db.MakeAccessor(args[0], readOnlySource, false)
 		if err != nil {
 			return err
 		}
 		defer src.Close()
+		importNetwork := network
+		if genesisFile != "" {
+			importNetwork, err = verifyBlockDBGenesis(src, genesisFile, network)
+			if err != nil {
+				return err
+			}
+		}
 		began, last := time.Now(), time.Now()
 		report := func(next basics.Round) {
 			if time.Since(last) >= 30*time.Second {
@@ -105,7 +116,7 @@ fill a segment are left out.`,
 				fmt.Printf("%s: imported up to round %d\n", time.Since(began).Round(time.Second), next-1)
 			}
 		}
-		stats, err := importDB(blockarchive.NewFSStore(archiveDir), src, network, segmentRounds, basics.Round(startRound), report)
+		stats, err := importDB(blockarchive.NewFSStore(archiveDir), src, importNetwork, segmentRounds, basics.Round(startRound), report)
 		fmt.Printf("imported rounds %d-%d: %d new block segments, %d already archived, %d certificates added\n",
 			stats.first, stats.next, stats.newSegments, stats.knownSegments, stats.certsAdded)
 		if stats.skippedHead+stats.skippedTail > 0 {
@@ -140,6 +151,31 @@ certificates are not checked.`,
 	},
 }
 
+var metricsCmd = &cobra.Command{
+	Use:   "metrics",
+	Short: "Expose archive lag metrics for Prometheus",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if network == "" {
+			return errors.New("--network is required")
+		}
+		if trustedNodeURL == "" {
+			return errors.New("--trusted-node is required")
+		}
+		archive, err := blockarchive.Open(blockarchive.NewFSStore(archiveDir), blockarchive.Options{Network: network})
+		if err != nil {
+			return err
+		}
+		trusted, err := loadTrustedNode(trustedNodeURL, trustedNodeToken)
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return serveArchiveMetrics(ctx, metricsListen, archive, trusted, network)
+	},
+}
+
 var fetchCmd = &cobra.Command{
 	Use:   "fetch",
 	Short: "Download the blocks the archive is missing from many peers at once",
@@ -150,9 +186,11 @@ starting at the archive tip, they are kept in a bounded memory buffer; other
 runs use a staging directory inside the archive. A segment is added only if
 its first block names the hash of the previous segment's last block. A segment
 that does not is dropped, the peers that served it are set aside, and it is
-downloaded again. The archive must hold blocks from a trusted source, such as
-an imported database, for this check to start from; into an empty archive the
-first segment is accepted as is.
+downloaded again. Before any segment is added, its final block hash is checked
+against the configured trusted algod. If that node is down or has not reached
+the round yet, the command waits; if the hashes differ, the segment is discarded
+and the command stops. The archive must hold blocks from a trusted source, such
+as an imported database, for the link check to start from.
 
 The command can be run on several machines sharing the archive, each with a
 different --shard. Run it again to continue after an interruption.`,
@@ -160,6 +198,9 @@ different --shard. Run it again to continue after an interruption.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if network == "" {
 			return errors.New("--network is required")
+		}
+		if trustedNodeURL == "" {
+			return errors.New("--trusted-node is required")
 		}
 		a, err := blockarchive.Open(blockarchive.NewFSStore(archiveDir), blockarchive.Options{Network: network, Create: true, SegmentRounds: segmentRounds})
 		if err != nil {
@@ -170,6 +211,10 @@ different --shard. Run it again to continue after an interruption.`,
 			if _, err = fmt.Sscanf(shardSpec, "%d/%d", &shard, &shards); err != nil || shards < 1 || shard < 0 || shard >= shards {
 				return fmt.Errorf("--shard %q is not of the form i/n with 0 <= i < n", shardSpec)
 			}
+		}
+		trusted, err := loadTrustedNode(trustedNodeURL, trustedNodeToken)
+		if err != nil {
+			return err
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -208,7 +253,7 @@ different --shard. Run it again to continue after an interruption.`,
 					time.Since(began).Round(time.Second), stats.next, stats.blocks, float64(stats.blocks)/secs, stats.errors, stats.fetched, stats.badSegments, stats.rejected)
 			}
 		}
-		stats, err := fetchWithOptions(ctx, a, archiveDir, addrs, basics.Round(fromRound), to, workers, perPeer, peerRate, bufferMB, shard, shards, report)
+		stats, err := fetchWithTrustedNode(ctx, a, archiveDir, addrs, basics.Round(fromRound), to, workers, perPeer, peerRate, bufferMB, shard, shards, trusted, report)
 		fmt.Printf("archive complete below round %d; %d segments fetched, %d added, %d rejected\n",
 			stats.next, stats.fetched, stats.promoted, stats.rejected)
 		return err
@@ -222,6 +267,8 @@ func init() {
 	_ = rootCmd.MarkPersistentFlagRequired("archive")
 	importCmd.Flags().Uint64Var(&segmentRounds, "segment-rounds", 0, fmt.Sprintf("Rounds per segment when creating the archive (default %d)", blockarchive.DefaultSegmentRounds))
 	importCmd.Flags().Uint64Var(&startRound, "start", 0, "Leave out rounds below this one, to continue an interrupted import")
+	importCmd.Flags().StringVar(&genesisFile, "genesis-file", "", "Require the source database's genesis ID and hash to match this file")
+	importCmd.Flags().BoolVar(&readOnlySource, "read-only-source", false, "Open the source block database read-only, including a live node's committed WAL data")
 	rootCmd.AddCommand(importCmd)
 	fetchCmd.Flags().Uint64Var(&segmentRounds, "segment-rounds", 0, fmt.Sprintf("Rounds per segment when creating the archive (default %d)", blockarchive.DefaultSegmentRounds))
 	fetchCmd.Flags().StringArrayVarP(&peerAddrs, "peer", "p", nil, "host:port of a peer to fetch from; may be repeated (default: the network's archival peers found through DNS)")
@@ -233,6 +280,12 @@ func init() {
 	fetchCmd.Flags().IntVar(&peerRate, "peer-rate", 50, "Maximum request starts per second to one peer; 0 disables pacing")
 	fetchCmd.Flags().IntVar(&bufferMB, "buffer", 2048, "Maximum in-memory direct-fetch segment buffer in MiB")
 	fetchCmd.Flags().StringVar(&shardSpec, "shard", "", "i/n: download only every n-th segment, starting with the i-th, to split the work between machines")
+	fetchCmd.Flags().StringVar(&trustedNodeURL, "trusted-node", "", "base URL of the algod that verified this network (required)")
+	fetchCmd.Flags().StringVar(&trustedNodeToken, "trusted-node-token-file", "", "file containing the trusted algod API token")
+	metricsCmd.Flags().StringVar(&trustedNodeURL, "trusted-node", "", "base URL of the algod that verified this network (required)")
+	metricsCmd.Flags().StringVar(&trustedNodeToken, "trusted-node-token-file", "", "file containing the trusted algod API token")
+	metricsCmd.Flags().StringVar(&metricsListen, "listen", "127.0.0.1:9283", "address for the Prometheus metrics endpoint")
+	rootCmd.AddCommand(metricsCmd)
 	rootCmd.AddCommand(verifyCmd)
 	rootCmd.AddCommand(fetchCmd)
 }

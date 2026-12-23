@@ -17,12 +17,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 
 	"github.com/algorand/go-algorand/agreement"
+	"github.com/algorand/go-algorand/config"
 	"github.com/algorand/go-algorand/data/basics"
 	"github.com/algorand/go-algorand/data/bookkeeping"
 	"github.com/algorand/go-algorand/ledger/store/blockarchive"
@@ -93,6 +95,45 @@ func decodeCert(rnd basics.Round, data []byte) (agreement.Certificate, error) {
 		return cert, fmt.Errorf("round %d: decoding certificate: %w", rnd, err)
 	}
 	return cert, nil
+}
+
+func verifyBlockDBGenesis(src db.Accessor, genesisFile, network string) (string, error) {
+	genesis, err := bookkeeping.LoadGenesisFromFile(genesisFile)
+	if err != nil {
+		return "", fmt.Errorf("loading genesis file: %w", err)
+	}
+	if network != "" && genesis.ID() != network {
+		return "", fmt.Errorf("genesis file belongs to network %q, not %q", genesis.ID(), network)
+	}
+
+	var earliest basics.Round
+	var firstBlock bookkeeping.Block
+	err = src.Atomic(func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		earliest, err = blockdb.BlockEarliest(tx)
+		if err != nil {
+			return err
+		}
+		firstBlock, err = blockdb.BlockGet(tx, earliest)
+		return err
+	})
+	if err != nil {
+		return "", fmt.Errorf("reading source genesis block: %w", err)
+	}
+	if earliest != 0 || firstBlock.Round() != 0 {
+		return "", fmt.Errorf("source database begins at round %d, not genesis round 0", earliest)
+	}
+	if firstBlock.GenesisID() != genesis.ID() {
+		return "", fmt.Errorf("source genesis block belongs to network %q, not %q", firstBlock.GenesisID(), genesis.ID())
+	}
+	params, ok := config.Consensus[genesis.Proto]
+	if !ok {
+		return "", fmt.Errorf("unsupported genesis protocol %q", genesis.Proto)
+	}
+	if params.SupportGenesisHash && firstBlock.GenesisHash() != genesis.Hash() {
+		return "", fmt.Errorf("source genesis block hash %v does not match genesis file hash %v", firstBlock.GenesisHash(), genesis.Hash())
+	}
+	return genesis.ID(), nil
 }
 
 type importStats struct {
@@ -175,16 +216,26 @@ func importDB(store blockarchive.Store, src db.Accessor, network string, segment
 		if err != nil {
 			return stats, err
 		}
-		_, err = a.Block(first)
+		existing, err := a.SegmentBlocks(first)
 		known := err == nil
 		if err != nil && !errors.Is(err, blockarchive.ErrNotFound) {
 			return stats, err
 		}
-		if err = a.PutBlocks(first, blocks); err != nil {
-			return stats, err
+		if known {
+			if len(existing) != len(blocks) {
+				return stats, fmt.Errorf("round %d: existing archive segment has %d blocks, imported segment has %d", first, len(existing), len(blocks))
+			}
+			for i := range blocks {
+				if !bytes.Equal(existing[i], blocks[i]) {
+					return stats, fmt.Errorf("round %d: %w", first+basics.Round(i), blockarchive.ErrConflict)
+				}
+			}
 		}
 		added, err := a.PutCerts(first, certs)
 		if err != nil {
+			return stats, err
+		}
+		if err = a.PutBlocks(first, blocks); err != nil {
 			return stats, err
 		}
 		if known {

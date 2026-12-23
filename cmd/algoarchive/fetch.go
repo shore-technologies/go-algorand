@@ -282,6 +282,7 @@ type fetcher struct {
 	a       *blockarchive.Archive
 	dir     string
 	peers   *peerSet
+	trusted trustedBlockVerifier
 	client  *http.Client
 	workers int
 	// perSegment is the number of blocks of one segment requested at once.
@@ -557,6 +558,10 @@ func fetch(ctx context.Context, a *blockarchive.Archive, dir string, addrs []str
 }
 
 func fetchWithOptions(ctx context.Context, a *blockarchive.Archive, dir string, addrs []string, from, to basics.Round, workers, perPeer, peerRate, bufferMB, shard, shards int, report func(fetchStats)) (fetchStats, error) {
+	return fetchWithTrustedNode(ctx, a, dir, addrs, from, to, workers, perPeer, peerRate, bufferMB, shard, shards, nil, report)
+}
+
+func fetchWithTrustedNode(ctx context.Context, a *blockarchive.Archive, dir string, addrs []string, from, to basics.Round, workers, perPeer, peerRate, bufferMB, shard, shards int, trusted trustedBlockVerifier, report func(fetchStats)) (fetchStats, error) {
 	if workers < 1 || perPeer < 1 || peerRate < 0 || bufferMB < 0 || shards < 1 || shard < 0 || shard >= shards {
 		return fetchStats{}, errors.New("workers, per-peer, and shards must be positive; peer-rate and buffer must not be negative; shard must be in range")
 	}
@@ -571,6 +576,7 @@ func fetchWithOptions(ctx context.Context, a *blockarchive.Archive, dir string, 
 		a:          a,
 		dir:        dir,
 		peers:      newPeerSet(addrs, perPeer, peerRate),
+		trusted:    trusted,
 		workers:    workers,
 		perSegment: 32,
 		client: &http.Client{
@@ -761,6 +767,26 @@ func fetchWithOptions(ctx context.Context, a *blockarchive.Archive, dir string, 
 						continue
 					}
 					break
+				}
+				if f.trusted != nil {
+					trustedRound := acceptNext + seg - 1
+					if err := f.trusted.checkBlockHash(ctx, trustedRound, s.LastHash); err != nil {
+						if errors.Is(err, errTrustedHashMismatch) {
+							f.peers.penalize(s.Peers, penaltyBadChain)
+							f.mu.Lock()
+							f.stats.rejected++
+							f.mu.Unlock()
+							if fromMemory {
+								bufferedBytes -= segmentSize(s)
+								delete(held, acceptNext)
+							} else if removeErr := os.Remove(f.stagingPath(acceptNext)); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+								setFailure(removeErr)
+								break
+							}
+						}
+						setFailure(err)
+						break
+					}
 				}
 				if fromMemory {
 					delete(held, acceptNext)

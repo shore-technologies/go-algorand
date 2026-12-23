@@ -244,3 +244,12 @@ func TestBlockQueueSyncerDeletion(t *testing.T) {
 		})
 	}
 }
+
+func TestHeldByColdUsesCachedArchiveProgress(t *testing.T) {
+	partitiontest.PartitionTest(t)
+
+	bq := &blockQueue{cold: &coldBlocks{}}
+	bq.coldNext.Store(500)
+	require.Equal(t, basics.Round(500), bq.heldByCold(1_000))
+	require.Equal(t, basics.Round(200), bq.heldByCold(200))
+}

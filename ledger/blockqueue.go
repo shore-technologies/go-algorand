@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/algorand/go-deadlock"
@@ -50,8 +51,10 @@ type blockQueue struct {
 	// cold, if set, holds the blocks the block database has forgotten.
 	cold *coldBlocks
 	// coldNext is a lower bound of the first round cold has no block for.
-	// It is only used by the syncer.
-	coldNext basics.Round
+	// The archive is checked asynchronously so an unavailable NAS cannot hold up
+	// block commits.
+	coldNext     atomic.Uint64
+	coldPollStop chan struct{}
 
 	mu      deadlock.Mutex
 	cond    *sync.Cond
@@ -95,6 +98,10 @@ func (bq *blockQueue) start() error {
 	if err != nil {
 		return err
 	}
+	if bq.cold != nil {
+		bq.coldPollStop = make(chan struct{})
+		go bq.pollColdProgress(bq.coldPollStop)
+	}
 
 	go bq.syncer()
 	return nil
@@ -103,6 +110,11 @@ func (bq *blockQueue) start() error {
 func (bq *blockQueue) stop() {
 	bq.mu.Lock()
 	closechan := bq.closed
+	coldPollStop := bq.coldPollStop
+	bq.coldPollStop = nil
+	if coldPollStop != nil {
+		close(coldPollStop)
+	}
 	if bq.running {
 		bq.running = false
 		bq.cond.Broadcast()
@@ -204,18 +216,40 @@ func (bq *blockQueue) syncer() {
 	}
 }
 
-// heldByCold lowers minToSave to the first round the block archive does not
-// hold, so that a block is only forgotten once it can be read from there.
-func (bq *blockQueue) heldByCold(minToSave basics.Round) basics.Round {
-	if bq.cold == nil || minToSave <= bq.coldNext {
-		return minToSave
+const coldProgressCheckInterval = time.Minute
+
+func (bq *blockQueue) pollColdProgress(stop <-chan struct{}) {
+	ticker := time.NewTicker(coldProgressCheckInterval)
+	defer ticker.Stop()
+	for {
+		bq.updateColdProgress()
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
 	}
+}
+
+func (bq *blockQueue) updateColdProgress() {
 	next, err := bq.cold.next()
 	if err != nil {
-		bq.l.log.Warnf("blockQueue.syncer: block archive: %v; keeping blocks from round %d", err, bq.coldNext)
-		return bq.coldNext
+		bq.l.log.Warnf("blockQueue: block archive progress check: %v; keeping blocks from round %d", err, bq.coldNext.Load())
+		return
 	}
-	bq.coldNext = next
+	current := bq.coldNext.Load()
+	if uint64(next) > current {
+		bq.coldNext.Store(uint64(next))
+	}
+}
+
+// heldByCold lowers minToSave to the cached first round the block archive does
+// not hold, so a slow or unavailable archive cannot block the block-saving loop.
+func (bq *blockQueue) heldByCold(minToSave basics.Round) basics.Round {
+	if bq.cold == nil {
+		return minToSave
+	}
+	next := basics.Round(bq.coldNext.Load())
 	if minToSave > next {
 		return next
 	}

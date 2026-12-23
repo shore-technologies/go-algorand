@@ -120,6 +120,7 @@ func TestColdBlocks(t *testing.T) {
 	cold, err := openColdBlocks(dir, chain[0].block)
 	require.NoError(t, err)
 	bq, blockDBs := coldTestQueue(t, chain[:rounds], cold)
+	bq.updateColdProgress()
 
 	// With no tracker asking for blocks, committing a block lets the syncer
 	// forget every earlier one. The archive holds it back at round 40.
@@ -170,6 +171,7 @@ func TestColdBlocksGrowingArchive(t *testing.T) {
 	cold, err := openColdBlocks(dir, chain[0].block)
 	require.NoError(t, err)
 	bq, blockDBs := coldTestQueue(t, chain[:rounds], cold)
+	bq.updateColdProgress()
 
 	require.NoError(t, bq.putBlock(chain[rounds].block, chain[rounds].cert))
 	bq.waitCommit(rounds)
@@ -189,6 +191,7 @@ func TestColdBlocksGrowingArchive(t *testing.T) {
 		_, err = a.PutCerts(basics.Round(first), certs)
 		require.NoError(t, err)
 	}
+	bq.updateColdProgress()
 
 	require.NoError(t, bq.putBlock(chain[rounds+1].block, chain[rounds+1].cert))
 	bq.waitCommit(rounds + 1)

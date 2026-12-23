@@ -181,6 +181,7 @@ func run() int {
 		// log is not setup yet, this will log to stderr
 		log.Fatalf("Cannot load config: %v", err)
 	}
+	applyRuntimeConfigOverrides(&cfg)
 
 	// log is not setup yet
 	fmt.Printf("Config loaded from %s\n", absolutePath)
@@ -461,6 +462,12 @@ func run() int {
 
 	s.Start()
 	return 0
+}
+
+func applyRuntimeConfigOverrides(cfg *config.Local) {
+	if blockArchiveDir := os.Getenv("ALGOD_BLOCK_ARCHIVE_DIR"); blockArchiveDir != "" {
+		cfg.BlockArchiveDir = blockArchiveDir
+	}
 }
 
 var startupConfigCheckFields = []string{

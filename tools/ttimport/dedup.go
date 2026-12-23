@@ -49,6 +49,9 @@ func removeNoops(dataDir string) error {
 	}
 	// where the ledger opens it (ledger/timetravel.go)
 	path := filepath.Join(dirs.TimeTravelGenesisDir, config.LedgerFilenamePrefix) + ".timetravel"
+	if cfg.TimeTravelRangeRounds != 0 {
+		return fmt.Errorf("the history in %s is split into ranges, which are written without no-op records; -dedup applies to a single store only", path+".ranges")
+	}
 	if _, err = os.Stat(path); err != nil {
 		return fmt.Errorf("no time travel store: %w", err)
 	}

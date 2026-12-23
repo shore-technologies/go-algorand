@@ -14,14 +14,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with go-algorand.  If not, see <https://www.gnu.org/licenses/>.
 
-// ttimport builds a time travel node's ledger from an existing archival
-// node's block database (ledger.block.sqlite) instead of the network. The
-// ledger opens the archive in place as its block database and replays it the
-// way algod replays after a restart, without certificate or signature checks,
-// resuming from where the data directory's trackers stand. Nothing is written
-// to the archive. Afterwards the data directory's own block database gets the
-// last blocks algod needs to start; start algod on the directory to keep
-// syncing from the network.
+// ttimport builds a time travel node's ledger from an archival node's block
+// database or a read-only block archive instead of the network. It replays the
+// source the way algod replays after a restart, without certificate or
+// signature checks, resuming from where the data directory's trackers stand.
+// Nothing is written to the source. Afterwards the data directory's own block
+// database gets the last blocks algod needs to start; start algod on the
+// directory to keep syncing from the network.
 package main
 
 import (
@@ -58,13 +57,22 @@ const blockDBFile = config.LedgerFilenamePrefix + ".block.sqlite"
 
 func main() {
 	blocks := flag.String("blocks", "", "source block database: <archival data dir>/<genesis id>/"+blockDBFile)
+	archive := flag.String("archive", "", "source block archive directory for this network")
 	dataDir := flag.String("d", "", "algod data directory to build: genesis.json, and config.json with EnableTimeTravel")
 	cpuprofile := flag.String("cpuprofile", "", "write a CPU profile of the run to this file")
 	memprofile := flag.String("memprofile", "", "write a heap profile to this file whenever resident memory reaches a new high (from 1 GiB, in 256 MiB steps), and on Ctrl-C")
 	verbose := flag.Bool("v", false, "also log the ledger's info messages")
 	dedup := flag.Bool("dedup", false, "instead of importing, remove the records that change nothing from the time travel store of -d, whose algod must be stopped")
+	until := flag.Uint64("until", 0, "with -archive: stop the replay at this round instead of the archive's last one, for timing samples; a later run continues from it")
 	flag.Parse()
-	if *dataDir == "" || (*blocks == "") != *dedup {
+	sources := 0
+	if *blocks != "" {
+		sources++
+	}
+	if *archive != "" {
+		sources++
+	}
+	if *dataDir == "" || (*dedup && sources != 0) || (!*dedup && sources != 1) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -102,10 +110,14 @@ func main() {
 		os.Exit(1)
 	}()
 	var err error
+	if *until != 0 && *archive == "" {
+		fmt.Fprintln(os.Stderr, "ttimport: -until needs -archive")
+		os.Exit(2)
+	}
 	if *dedup {
 		err = removeNoops(*dataDir)
 	} else {
-		err = run(*blocks, *dataDir, *memprofile)
+		err = run(*blocks, *archive, *dataDir, *memprofile, *until)
 	}
 	pprof.StopCPUProfile()
 	if err != nil {
@@ -114,7 +126,7 @@ func main() {
 	}
 }
 
-func run(blocksPath, dataDir, memprofile string) error {
+func run(blocksPath, archivePath, dataDir, memprofile string, until uint64) error {
 	genesis, err := bookkeeping.LoadGenesisFromFile(filepath.Join(dataDir, config.GenesisJSONFile))
 	if err != nil {
 		return err
@@ -129,35 +141,61 @@ func run(blocksPath, dataDir, memprofile string) error {
 	if cfg.Archival {
 		return errors.New("the data directory's config.json must not set Archival: the node keeps only the last blocks")
 	}
-	// The ledger opens <dir>/ledger.block.sqlite, and (like db.MakeAccessor) creates it if missing.
-	if filepath.Base(blocksPath) != blockDBFile {
-		return fmt.Errorf("the source must be named %s", blockDBFile)
-	}
-	if _, err = os.Stat(blocksPath); err != nil {
-		return err
-	}
-	src, err := db.MakeAccessor(blocksPath, true, false)
-	if err != nil {
-		return fmt.Errorf("%s: %w", blocksPath, err)
-	}
-	defer src.Close()
-	// Check the network before a replay that can take days. An empty source fails
-	// here too; the ledger would write a genesis block into it.
+	var sourceArchive *archiveSource
+	var srcDB *sql.DB
 	var tip basics.Round
-	var tipHdr []byte
-	err = src.Handle.QueryRow("SELECT rnd, hdrdata FROM blocks ORDER BY rnd DESC LIMIT 1").Scan(&tip, &tipHdr)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%s has no blocks", blocksPath)
-	}
-	if err != nil {
-		return fmt.Errorf("%s: %w", blocksPath, err)
-	}
-	var hdr bookkeeping.BlockHeader
-	if err = protocol.Decode(tipHdr, &hdr); err != nil {
-		return fmt.Errorf("%s round %d: %w", blocksPath, tip, err)
-	}
-	if hdr.GenesisHash != genesis.Hash() {
-		return fmt.Errorf("%s belongs to another network (genesis hash %v)", blocksPath, hdr.GenesisHash)
+	var readHeader func(basics.Round) (bookkeeping.BlockHeader, bool)
+	if archivePath != "" {
+		sourceArchive, tip, err = openArchiveSource(archivePath, genesis.ID(), genesis.Hash())
+		if err != nil {
+			return err
+		}
+		if until != 0 && basics.Round(until) < tip {
+			// the ledger replays up to the last round of its block database,
+			// so a shorter tail ends the replay there
+			tip = basics.Round(until)
+		}
+		cfg.BlockArchiveDir = archivePath
+		readHeader = sourceArchive.header
+	} else {
+		// The ledger opens <dir>/ledger.block.sqlite, and (like db.MakeAccessor) creates it if missing.
+		if filepath.Base(blocksPath) != blockDBFile {
+			return fmt.Errorf("the source must be named %s", blockDBFile)
+		}
+		if _, err = os.Stat(blocksPath); err != nil {
+			return err
+		}
+		src, openErr := db.MakeAccessor(blocksPath, true, false)
+		if openErr != nil {
+			return fmt.Errorf("%s: %w", blocksPath, openErr)
+		}
+		defer src.Close()
+		srcDB = src.Handle
+		// Check the network before a replay that can take days. An empty source fails
+		// here too; the ledger would write a genesis block into it.
+		var tipHdr []byte
+		err = srcDB.QueryRow("SELECT rnd, hdrdata FROM blocks ORDER BY rnd DESC LIMIT 1").Scan(&tip, &tipHdr)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%s has no blocks", blocksPath)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", blocksPath, err)
+		}
+		var hdr bookkeeping.BlockHeader
+		if err = protocol.Decode(tipHdr, &hdr); err != nil {
+			return fmt.Errorf("%s round %d: %w", blocksPath, tip, err)
+		}
+		if hdr.GenesisHash != genesis.Hash() {
+			return fmt.Errorf("%s belongs to another network (genesis hash %v)", blocksPath, hdr.GenesisHash)
+		}
+		readHeader = func(round basics.Round) (bookkeeping.BlockHeader, bool) {
+			var data []byte
+			var blockHeader bookkeeping.BlockHeader
+			if srcDB.QueryRow("SELECT hdrdata FROM blocks WHERE rnd = ?", int64(round)).Scan(&data) != nil || protocol.Decode(data, &blockHeader) != nil {
+				return bookkeeping.BlockHeader{}, false
+			}
+			return blockHeader, true
+		}
 	}
 
 	log := logging.Base()
@@ -165,17 +203,35 @@ func run(blocksPath, dataDir, memprofile string) error {
 	if err != nil {
 		return err
 	}
-	srcDir, err := os.Stat(filepath.Dir(blocksPath))
-	if err != nil {
-		return err
-	}
-	// the ledger writes its account DB, history and catchpoint dirs in these, and ttimport rewrites the block DB
-	for _, dir := range []string{dirs.BlockGenesisDir, dirs.TrackerGenesisDir, dirs.TimeTravelGenesisDir, dirs.CatchpointGenesisDir} {
-		if fi, statErr := os.Stat(dir); statErr == nil && os.SameFile(fi, srcDir) {
-			return fmt.Errorf("the data directory's ledger would write into the source's directory %s", dir)
+	// The ledger writes its account DB, history and catchpoint dirs in these, and
+	// ttimport replaces the block DB's recent tail.
+	if sourceArchive == nil {
+		srcDir, statErr := os.Stat(filepath.Dir(blocksPath))
+		if statErr != nil {
+			return statErr
+		}
+		for _, dir := range []string{dirs.BlockGenesisDir, dirs.TrackerGenesisDir, dirs.TimeTravelGenesisDir, dirs.CatchpointGenesisDir} {
+			if fi, statErr := os.Stat(dir); statErr == nil && os.SameFile(fi, srcDir) {
+				return fmt.Errorf("the data directory's ledger would write into the source's directory %s", dir)
+			}
+		}
+	} else {
+		srcDir, statErr := os.Stat(archivePath)
+		if statErr != nil {
+			return statErr
+		}
+		for _, dir := range []string{dirs.BlockGenesisDir, dirs.TrackerGenesisDir, dirs.TimeTravelGenesisDir, dirs.CatchpointGenesisDir} {
+			if fi, statErr := os.Stat(dir); statErr == nil && os.SameFile(fi, srcDir) {
+				return fmt.Errorf("the data directory's ledger would write into the block archive directory %s", dir)
+			}
 		}
 	}
 	dstPath := filepath.Join(dirs.BlockGenesisDir, blockDBFile)
+	if sourceArchive != nil {
+		if _, err = copyArchiveBlocks(sourceArchive, dstPath, sourceArchive.tailStart(tip), tip); err != nil {
+			return fmt.Errorf("preparing the recent block tail from the archive: %w", err)
+		}
+	}
 
 	bal, err := genesis.Balances()
 	if err != nil {
@@ -184,12 +240,18 @@ func run(blocksPath, dataDir, memprofile string) error {
 	// Archival is off, so the ledger neither resets nor prunes the archive: it
 	// only writes blocks added to it, and replay adds none.
 	replayDirs := dirs
-	replayDirs.BlockGenesisDir = filepath.Dir(blocksPath)
+	if sourceArchive == nil {
+		replayDirs.BlockGenesisDir = filepath.Dir(blocksPath)
+	}
 	cfg.CatchpointTracking = config.CatchpointTrackingModeUntracked // no catchpoint work during the import
 	from := accountsRound(filepath.Join(dirs.TrackerGenesisDir, config.LedgerFilenamePrefix+".tracker.sqlite"))
-	fmt.Printf("replaying rounds %d..%d of the source; start algod on %s only after this finishes\n", from+1, tip, dataDir)
+	if from >= tip {
+		fmt.Printf("the ledger is at round %d, at or past the source's round %d; nothing to replay\n", from, tip)
+	} else {
+		fmt.Printf("replaying rounds %d..%d of the source; start algod on %s only after this finishes\n", from+1, tip, dataDir)
+	}
 	start := time.Now()
-	stopProgress := reportProgress(src.Handle, from, tip, start, memprofile)
+	stopProgress := reportProgress(readHeader, from, tip, start, memprofile)
 	l, err := data.LoadLedger(log, ledger.DirsAndPrefix{DBFilePrefix: config.LedgerFilenamePrefix, ResolvedGenesisDirs: replayDirs},
 		false, genesis.Proto, bal, genesis.ID(), genesis.Hash(), cfg)
 	stopProgress()
@@ -218,7 +280,14 @@ func run(blocksPath, dataDir, memprofile string) error {
 			lo = min(lo, stateproof.GetOldestExpectedStateProof(&h).SubSaturate(basics.Round(proto.StateProofInterval+proto.StateProofVotersLookback)))
 		}
 	}
-	copied, err := keepBlocks(src.Handle, dstPath, lo, latest)
+	var copied bool
+	if sourceArchive != nil {
+		// The archive ends at tip; a ledger that followed its node is past it
+		// and keeps its own tail.
+		copied, err = copyArchiveBlocks(sourceArchive, dstPath, lo, min(latest, tip))
+	} else {
+		copied, err = keepBlocks(srcDB, dstPath, lo, latest)
+	}
 	if err != nil {
 		return fmt.Errorf("copying the last blocks into %s: %w", dstPath, err)
 	}
@@ -253,7 +322,7 @@ const progressInterval = 10 * time.Second
 // block cache and memtables, and SQLite's page caches. With memprofile set, it
 // writes a heap profile there whenever resident memory reaches a new high, so
 // that one is left after an OOM kill.
-func reportProgress(src *sql.DB, from, tip basics.Round, start time.Time, memprofile string) (stop func()) {
+func reportProgress(readHeader func(basics.Round) (bookkeeping.BlockHeader, bool), from, tip basics.Round, start time.Time, memprofile string) (stop func()) {
 	done, finished := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(finished)
@@ -278,9 +347,7 @@ func reportProgress(src *sql.DB, from, tip basics.Round, start time.Time, mempro
 				secs := now.Sub(prevAt).Seconds()
 				share := func(name string) float64 { return (cur[name] - prev[name]) / 1e6 / secs * 100 }
 				line := fmt.Sprintf("round %d/%d", int64(rnd), tip)
-				var hdr bookkeeping.BlockHeader
-				var buf []byte
-				if src.QueryRow("SELECT hdrdata FROM blocks WHERE rnd = ?", int64(rnd)).Scan(&buf) == nil && protocol.Decode(buf, &hdr) == nil {
+				if hdr, ok := readHeader(basics.Round(rnd)); ok {
 					line += time.Unix(hdr.TimeStamp, 0).UTC().Format(" (2006-01-02)")
 				}
 				line += fmt.Sprintf(": %.0f rounds/s, %.0f txns/s, block reads %.0f%%, account writes %.0f%%, history writes %.0f%%",

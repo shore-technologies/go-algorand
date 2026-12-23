@@ -27,6 +27,18 @@ import (
 	"github.com/algorand/go-algorand/config"
 )
 
+func TestApplyRuntimeConfigOverrides(t *testing.T) {
+	cfg := config.GetDefaultLocal()
+	cfg.BlockArchiveDir = "/persisted/archive"
+	t.Setenv("ALGOD_BLOCK_ARCHIVE_DIR", "/mounted/archive")
+	applyRuntimeConfigOverrides(&cfg)
+	require.Equal(t, "/mounted/archive", cfg.BlockArchiveDir)
+
+	t.Setenv("ALGOD_BLOCK_ARCHIVE_DIR", "")
+	applyRuntimeConfigOverrides(&cfg)
+	require.Equal(t, "/mounted/archive", cfg.BlockArchiveDir)
+}
+
 func BenchmarkAlgodStartup(b *testing.B) {
 	tmpDir := b.TempDir()
 	genesisFile, err := os.ReadFile("../../installer/genesis/devnet/genesis.json")

@@ -1,18 +1,19 @@
 # ttimport
 
-`ttimport` builds a non-archival [time travel](../../ledger/timetravel/README.md) node (`EnableTimeTravel: true`, `Archival: false`) from an archival node's block database instead of the network. It writes the account DB and the history of every round into a new data directory, then copies over the last blocks algod needs. algod started on that directory continues from the network.
+`ttimport` builds a non-archival [time travel](../../ledger/timetravel/README.md) node (`EnableTimeTravel: true`, `Archival: false`) from either an archival node's block database or a read-only block archive instead of the network. It writes the account DB and the history of every round into a new data directory, then copies over the last blocks algod needs. algod started on that directory continues from the network.
 
 A time travel node must be built from genesis, since the history comes from every round's state delta and fast catchup is refused. Syncing from genesis over the network takes weeks on mainnet. On fnet's first 40k rounds, `ttimport` replayed ~8,700 rounds/s, ~35× a network sync and 1.6× applying the blocks one by one with `AddBlock`, and produced a byte-identical history.
 
 ## How it works
 
-- The ledger opens the archive in place as its block database. It replays the archive the way algod replays its own blocks after a restart: no certificate or signature checks, so use an archive you trust. The replay starts from wherever the data directory's account DB stands.
-- `ttimport` never writes to the archive. Both `Archival` and catchpoint tracking are off for the run, so the ledger neither resets nor prunes the archive. Replay adds no blocks, so the ledger writes none to it.
-- The replay ends at the archive's last round as of when the ledger opens it. The data directory's own block database then gets, in one transaction, the blocks that catchpoint catchup would fetch: about 1,000 rounds before the account DB's round, more while state proofs lag, up to the last round.
+- With `-blocks`, the ledger opens the source SQLite database in place. With `-archive`, it reads old rounds through the ledger's block-archive reader and the archive's `BlockArchiveDir` setting; it does not copy the full archive into SQLite.
+- Replay follows algod's restart path and does not check certificates or signatures, so use a verified archive. The replay starts from wherever the data directory's account DB stands and ends at the last complete archived segment available when the import begins.
+- `ttimport` never writes to either source. In archive mode it first copies the archive's latest segment to the output block database so the ledger can discover the tip. After replay, the output gets, in one transaction, the blocks that catchpoint catchup would fetch: about 1,000 rounds before the account DB's round, more while state proofs lag, up to the replayed tip.
+- Both `Archival` and catchpoint tracking are off for the run, so the ledger neither resets nor prunes the archive. Replay adds no blocks to the source.
 
 ## What you need
 
-- **An archival node's block database for the same network**, holding every round from genesis: `<archival data dir>/<genesis id>/ledger.block.sqlite`, or under its `BlockDBDir` or `ColdDataDir`.
+- **One source for the same network:** either an archival node's block database holding every round from genesis, or a block archive holding complete segments from genesis. The block archive must be available read-only to `ttimport` and must be separate from the output data directories.
   - The archival node can keep running. Blocks it writes during the import are left for a rerun, which replays only the new rounds. This was tested with a writer appending blocks to the archive the way algod's block queue does.
 - **Disk for the new data directory:**
   - the history: ~65 GB on mainnet (57–73, see the [estimate](../../ledger/timetravel/README.md#mainnet-estimates)), 3.2 GB for fnet's 25.3 M rounds;
@@ -39,10 +40,12 @@ A time travel node must be built from genesis, since the history comes from ever
 
    Set anything that decides where the ledger's files go **now**: `TimeTravelDBDir`, `HotDataDir`, `ColdDataDir`, `TrackerDBDir`, `BlockDBDir`. `ttimport` writes to the directories they resolve to, and algod later looks for its files there. None of them may resolve to the archive's directory. `TimeTravelCheckpointInterval` is also fixed once the history exists; keep the default of 1.
 
+   Two more settings are fixed from the first round and belong in this file for a node that serves search: `TimeTravelRangeRounds` splits the history into sealed, movable ranges of that many rounds (`ledger.timetravel.ranges/`, managed with [`ttrange`](../ttrange)), and `EnableTimeTravelIndex` writes the lookup index (transactions by ID, address, asset and app; asset holders; app opt-ins; auth addresses; asset names; proposers) in the same batch as each round's state. A history imported without them has to be imported again to get them.
+
 2. Run the import:
 
    ```sh
-   ttimport -blocks /var/lib/algorand/mainnet-v1.0/ledger.block.sqlite -d ~/tt
+   ttimport -archive /var/lib/algorand/block-archive/testnet-v1.0 -d ~/tt
    ```
 
    On a 40k-round fnet archive:
@@ -53,7 +56,7 @@ A time travel node must be built from genesis, since the history comes from ever
    /home/me/tt/fnet-v1/ledger.block.sqlite now holds rounds 38995..40000
    ```
 
-   A replay that can take days prints a progress line every 10 seconds:
+   For a SQLite source, use `-blocks /path/to/ledger.block.sqlite` instead. A replay that can take days prints a progress line every 10 seconds:
    - the replayed round and its block's date;
    - rounds/s and txns/s over the interval, and overall rounds/s;
    - the share of the interval spent reading blocks, writing the account DB, and writing the history;
@@ -102,9 +105,11 @@ Reads and `/versions` answer the same afterwards. The one difference: objects cr
 
 | flag | |
 |---|---|
-| `-blocks` | the archive's block database; the file must be named `ledger.block.sqlite` |
+| `-blocks` | source SQLite block database; the file must be named `ledger.block.sqlite` |
+| `-archive` | source block archive directory; mutually exclusive with `-blocks` |
 | `-d` | the data directory to build: `genesis.json`, and `config.json` with `EnableTimeTravel` and without `Archival` |
-| `-dedup` | instead of importing, remove the no-op records from the time travel store of `-d` (no `-blocks`) |
+| `-dedup` | instead of importing, remove the no-op records from the time travel store of `-d` (no `-blocks`); single stores only, ranges are written without them |
+| `-until <round>` | with `-archive`: stop the replay at this round instead of the archive's last one, for timing samples; a later run without it continues from there |
 | `-v` | also print the ledger's info log |
 | `-cpuprofile <file>` | CPU profile of the run, kept on Ctrl-C |
 | `-memprofile <file>` | heap profile, rewritten whenever resident memory reaches a new high (from 1 GiB, in 256 MiB steps) and on Ctrl-C, so that one survives an OOM kill |
@@ -114,8 +119,8 @@ Reads and `/versions` answer the same afterwards. The one difference: objects cr
 `ttimport` refuses, before replaying:
 
 - a `config.json` without `EnableTimeTravel`, or with `Archival`;
-- a source not named `ledger.block.sqlite`, a missing source, and a source with no blocks;
-- a source from another network, judged by its last block header's genesis hash against `genesis.json`;
+- a source not named `ledger.block.sqlite`, a missing source, and a source with no blocks or complete archive segments;
+- a source from another network, judged by its network ID and genesis hash against `genesis.json`;
 - a data directory whose ledger directories resolve into the source's directory.
 
 The ledger refuses a data directory that is ahead of the source. For an archival time travel node (`Archival: true`), sync from genesis over the network instead.

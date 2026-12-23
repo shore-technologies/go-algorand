@@ -621,6 +621,20 @@ type Local struct {
 	// disk to keep their latency down. To move an existing store, stop the node and move its ledger.timetravel directory.
 	TimeTravelDBDir string `version[39]:""`
 
+	// TimeTravelRangeRounds splits the time travel history into ranges of this many rounds, each its own store under
+	// a ledger.timetravel.ranges directory. A range is sealed once full and can then be moved to other storage with
+	// tools/ttrange, which checks its checksum at the new location before the node serves it from there. 0 keeps the
+	// whole history in one ledger.timetravel store. It must be a multiple of TimeTravelCheckpointInterval and is fixed
+	// when the history is created: switching an existing history between the two layouts means importing it again.
+	TimeTravelRangeRounds uint64 `version[39]:"0"`
+
+	// EnableTimeTravelIndex writes a lookup index beside the time travel history, in the same batch as each round's
+	// state: the location of every transaction by ID, address, asset and app (inner transactions included), the
+	// current holders of each asset, the accounts opted into each app, accounts by auth address, assets by name and
+	// unit, and the rounds each account proposed or was expired or marked absent in. The indexer-compatible API is
+	// served from it. Set it before the first round is written: rounds written without it are not indexed.
+	EnableTimeTravelIndex bool `version[39]:"false"`
+
 	// EnableTxnEvalTracer turns on features in the BlockEvaluator which collect data on transactions, exposing them via algod APIs.
 	// It will store txn deltas created during block evaluation, potentially consuming much larger amounts of memory,
 	EnableTxnEvalTracer bool `version[27]:"false"`

@@ -16,4 +16,7 @@ output-options:
   skip-prune: true
   user-templates:
     echo/echo-register.tmpl: ./templates/echo/echo-register.tmpl
+additional-imports:
+  - alias: basics
+    package: github.com/algorand/go-algorand/data/basics
 output: ./server/v2/generated/data/routes.go

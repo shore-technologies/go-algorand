@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 
+	basics "github.com/algorand/go-algorand/data/basics"
 	"github.com/labstack/echo/v4"
 	"github.com/oapi-codegen/runtime"
 )

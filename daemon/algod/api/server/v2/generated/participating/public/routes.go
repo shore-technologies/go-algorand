@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	. "github.com/algorand/go-algorand/daemon/algod/api/server/v2/generated/model"
+	basics "github.com/algorand/go-algorand/data/basics"
 	"github.com/labstack/echo/v4"
 	"github.com/oapi-codegen/runtime"
 )

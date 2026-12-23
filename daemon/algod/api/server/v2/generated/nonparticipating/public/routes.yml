@@ -15,6 +15,8 @@ output-options:
   user-templates:
     echo/echo-register.tmpl: ./templates/echo/echo-register.tmpl
 additional-imports:
+  - alias: basics
+    package: github.com/algorand/go-algorand/data/basics
   - alias: "."
     package: "github.com/algorand/go-algorand/daemon/algod/api/server/v2/generated/model"
 output: ./server/v2/generated/nonparticipating/public/routes.go

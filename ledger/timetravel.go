@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"time"
@@ -52,11 +53,13 @@ import (
 // outside) the tracker DB transaction, so the store always reaches at least
 // the tracker DB round; replays after a crash are skipped by the store.
 type historyTracker struct {
-	store *timetravel.Store
+	store timetravel.History
 	path  string
+	index bool // write the lookup index with each round
 
-	mu      deadlock.Mutex
-	pending []historyRound
+	mu       deadlock.Mutex
+	pending  []historyRound
+	indexErr error // a round whose index could not be built; fails the next commit
 
 	// online holds the accounts online as of the last round given to
 	// newBlock, for each round's expired stake. Only loadFromDisk and
@@ -71,7 +74,8 @@ type historyTracker struct {
 type historyRound struct {
 	rnd     basics.Round
 	changes []timetravel.Change
-	idx     map[string]int // changes by key
+	idx     map[string]int      // changes by key
+	index   []timetravel.Change // lookup index entries, with EnableTimeTravelIndex
 	hdr     []byte
 	expired *uint64 // expired online stake, for rounds with ExcludeExpiredCirculation
 }
@@ -102,11 +106,37 @@ func replayChanges(delta *ledgercore.StateDelta) int {
 func openHistoryTracker(dirs DirsAndPrefix, cfg config.Local, log logging.Logger) (*historyTracker, error) {
 	// hand-built DirsAndPrefix may lack the time travel dir: keep the store next to the blocks then
 	path := filepath.Join(cmp.Or(dirs.TimeTravelGenesisDir, dirs.BlockGenesisDir), dirs.DBFilePrefix) + ".timetravel"
-	s, err := timetravel.Open(path, timetravel.Options{CheckpointInterval: cfg.TimeTravelCheckpointInterval, Logger: pebbleLog{log}})
+	s, path, err := openHistory(path, cfg, log)
 	if err != nil {
-		return nil, fmt.Errorf("opening time travel store %s: %w", path, err)
+		return nil, err
 	}
-	return &historyTracker{store: s, path: path, reeval: make(chan struct{}, 2)}, nil
+	return &historyTracker{store: s, path: path, index: cfg.EnableTimeTravelIndex, reeval: make(chan struct{}, 2)}, nil
+}
+
+// openHistory opens the time travel history at path: one store, or with
+// TimeTravelRangeRounds set, the ranges in path + ".ranges". A history in the
+// other layout is refused rather than silently started over.
+func openHistory(path string, cfg config.Local, log logging.Logger) (timetravel.History, string, error) {
+	opts := timetravel.Options{CheckpointInterval: cfg.TimeTravelCheckpointInterval, Logger: pebbleLog{log}}
+	rangesPath := path + ".ranges"
+	if cfg.TimeTravelRangeRounds == 0 {
+		if _, err := os.Stat(rangesPath); err == nil {
+			return nil, "", fmt.Errorf("time travel history %s is split into ranges but TimeTravelRangeRounds is 0", rangesPath)
+		}
+		s, err := timetravel.Open(path, opts)
+		if err != nil {
+			return nil, "", fmt.Errorf("opening time travel store %s: %w", path, err)
+		}
+		return s, path, nil
+	}
+	if _, err := os.Stat(path); err == nil {
+		return nil, "", fmt.Errorf("time travel store %s is a single store but TimeTravelRangeRounds is %d: import the history again into ranges, or set TimeTravelRangeRounds to 0", path, cfg.TimeTravelRangeRounds)
+	}
+	r, err := timetravel.OpenRanges(rangesPath, cfg.TimeTravelRangeRounds, opts)
+	if err != nil {
+		return nil, "", fmt.Errorf("opening time travel ranges %s: %w", rangesPath, err)
+	}
+	return r, rangesPath, nil
 }
 
 // checkAccountsNotAhead refuses an account DB ahead of the block DB, which
@@ -159,7 +189,11 @@ func (ht *historyTracker) loadFromDisk(l ledgerForTracker, dbRound basics.Round)
 	for _, ad := range l.GenesisAccounts() {
 		totals.AddAccount(l.GenesisProto().RewardUnit, ledgercore.ToAccountData(ad), &ot)
 	}
-	if err := ht.store.AddRound(0, timetravel.GenesisChanges(l.GenesisAccounts(), totals), protocol.Encode(&hdr), nil); err != nil {
+	var index []timetravel.Change
+	if ht.index {
+		index = timetravel.GenesisIndexChanges(l.GenesisAccounts())
+	}
+	if err := ht.store.AddIndexedRound(0, timetravel.GenesisChanges(l.GenesisAccounts(), totals), index, protocol.Encode(&hdr), nil); err != nil {
 		return err
 	}
 	return ht.store.Sync()
@@ -225,6 +259,28 @@ func (ht *historyTracker) newBlock(blk bookkeeping.Block, delta ledgercore.State
 		r.idx[string(ch.Key)] = i
 	}
 	r.expired = ht.expiredStake(blk, &delta)
+	if ht.index {
+		// the state just before this block, for the few entries that need
+		// the old value: pending rounds first, then the store
+		ht.mu.Lock()
+		v := &histView{store: ht.store, pending: ht.pending}
+		ht.mu.Unlock()
+		if last, ok := ht.store.Last(); ok {
+			v.last = basics.Round(last)
+		}
+		prev := func(key []byte) ([]byte, bool, error) {
+			if blk.Round() == 0 {
+				return nil, false, nil
+			}
+			return v.Get(key, uint64(blk.Round())-1)
+		}
+		var err error
+		if r.index, err = timetravel.IndexChanges(&blk, &delta, prev); err != nil {
+			ht.mu.Lock()
+			ht.indexErr = fmt.Errorf("building the lookup index of round %d: %w", blk.Round(), err)
+			ht.mu.Unlock()
+		}
+	}
 	ht.mu.Lock()
 	ht.pending = append(ht.pending, r)
 	ht.mu.Unlock()
@@ -246,13 +302,17 @@ func (ht *historyTracker) prepareCommit(dcc *deferredCommitContext) error {
 		n++
 	}
 	rounds := ht.pending[:n]
+	indexErr := ht.indexErr
 	ht.mu.Unlock()
+	if indexErr != nil {
+		return indexErr
+	}
 	if n == 0 {
 		return nil
 	}
 	defer ledgerTimeTravelWriteMicros.AddMicrosecondsSince(time.Now(), nil)
 	for _, r := range rounds {
-		if err := ht.store.AddRound(uint64(r.rnd), r.changes, r.hdr, r.expired); err != nil {
+		if err := ht.store.AddIndexedRound(uint64(r.rnd), r.changes, r.index, r.hdr, r.expired); err != nil {
 			return err
 		}
 	}
@@ -322,7 +382,7 @@ func (l *Ledger) historyNow(rnd basics.Round) *histView {
 // histView reads the history: the rounds the tracker has not written to the
 // store yet (in memory) first, then the store.
 type histView struct {
-	store   *timetravel.Store
+	store   timetravel.History
 	pending []historyRound // oldest first; never modified in place
 	last    basics.Round   // the store holds every round up to last
 }

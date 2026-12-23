@@ -100,12 +100,14 @@ func TestTimeTravelLookups(t *testing.T) {
 	for _, tc := range []struct {
 		n        uint64
 		archival bool
-	}{{1, false}, {7, false}, {1, true}} {
-		t.Run(fmt.Sprintf("N=%d,archival=%v", tc.n, tc.archival), func(t *testing.T) {
+		ranges   uint64 // rounds per range; 0 for one store
+	}{{1, false, 0}, {7, false, 0}, {1, true, 0}, {1, false, 256}, {7, false, 70}} {
+		t.Run(fmt.Sprintf("N=%d,archival=%v,ranges=%d", tc.n, tc.archival, tc.ranges), func(t *testing.T) {
 			genBalances, addrs, _ := ledgertesting.NewTestGenesis()
 			cfg := config.GetDefaultLocal()
 			cfg.EnableTimeTravel = true
 			cfg.TimeTravelCheckpointInterval = tc.n
+			cfg.TimeTravelRangeRounds = tc.ranges
 			cfg.MaxAcctLookback = 4 // the window checks below count on it
 			var opts []simpleLedgerOption
 			if !tc.archival {
@@ -546,6 +548,195 @@ func TestTimeTravelDBDir(t *testing.T) {
 	l.Close()
 }
 
+// TestTimeTravelRangesLayout checks that a history is opened in the layout it
+// was written in: ranges when TimeTravelRangeRounds is set, and that a
+// history in the other layout is refused rather than started over.
+func TestTimeTravelRangesLayout(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	genesisInitState, _ := ledgertesting.GenerateInitState(t, protocol.ConsensusCurrentVersion, 10)
+	cfg := config.GetDefaultLocal()
+	cfg.EnableTimeTravel = true
+	cfg.TimeTravelRangeRounds = 8
+	cfg.BlockDBDir = t.TempDir()
+	root := t.TempDir()
+	open := func() (*Ledger, error) {
+		dirs, err := cfg.EnsureAndResolveGenesisDirs(root, "gid", logging.TestingLog(t))
+		require.NoError(t, err)
+		return OpenLedger(logging.TestingLog(t), DirsAndPrefix{DBFilePrefix: config.LedgerFilenamePrefix, ResolvedGenesisDirs: dirs}, false, genesisInitState, cfg)
+	}
+	rangesDir := filepath.Join(cfg.BlockDBDir, "gid", "ledger.timetravel.ranges")
+
+	l, err := open()
+	require.NoError(t, err)
+	for range 20 {
+		addEmptyValidatedBlock(t, l, genesisInitState.Accounts)
+	}
+	commitRoundLookback(0, l)
+	l.Close()
+	require.FileExists(t, filepath.Join(rangesDir, "catalog.json"))
+	r, err := timetravel.OpenRanges(rangesDir, 0, timetravel.Options{})
+	require.NoError(t, err)
+	require.Len(t, r.Sealed(), 2, "rounds 0..15 are sealed, 16..20 current")
+	for _, info := range r.Sealed() {
+		require.NoError(t, r.Verify(info.First))
+	}
+	require.NoError(t, r.Close())
+
+	// the same history opened as a single store is refused
+	cfg.TimeTravelRangeRounds = 0
+	_, err = open()
+	require.ErrorContains(t, err, "split into ranges")
+
+	// a range size that does not match the catalog is refused
+	cfg.TimeTravelRangeRounds = 16
+	_, err = open()
+	require.ErrorContains(t, err, "8 rounds per range, not 16")
+
+	// and a single store opened as ranges is refused
+	cfg.BlockDBDir = t.TempDir()
+	root = t.TempDir()
+	cfg.TimeTravelRangeRounds = 0
+	l, err = open()
+	require.NoError(t, err)
+	l.Close()
+	cfg.TimeTravelRangeRounds = 8
+	_, err = open()
+	require.ErrorContains(t, err, "is a single store")
+}
+
+// TestTimeTravelIndexInLedger checks that with EnableTimeTravelIndex the
+// ledger writes the lookup index with each round: every transaction of the
+// kept blocks is found by ID and by participant at its position, and the
+// current-state lists follow opt-ins and opt-outs across range boundaries.
+func TestTimeTravelIndexInLedger(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	genBalances, addrs, _ := ledgertesting.NewTestGenesis()
+	cfg := config.GetDefaultLocal()
+	cfg.EnableTimeTravel = true
+	cfg.EnableTimeTravelIndex = true
+	cfg.TimeTravelRangeRounds = 16
+	cfg.MaxAcctLookback = 4
+	dl := NewDoubleLedger(t, genBalances, protocol.ConsensusFuture, cfg)
+	defer dl.Close()
+	l := dl.validator
+
+	asa := dl.txn(&txntest.Txn{Type: "acfg", Sender: addrs[0], AssetParams: basics.AssetParams{Total: 1e12, UnitName: "TTU", AssetName: "TimeTravelAsset"}}).ApplyData.ConfigAsset
+	dl.txn(&txntest.Txn{Type: "axfer", Sender: addrs[1], AssetReceiver: addrs[1], XferAsset: asa}) // opt in
+	app := dl.createApp(addrs[2], counterApp, basics.StateSchema{NumUint: 1})
+	dl.fullBlock(&txntest.Txn{Type: "pay", Sender: addrs[2], Receiver: app.Address(), Amount: 10_000_000})
+	call := func(sender basics.Address, oc transactions.OnCompletion, accounts ...basics.Address) *txntest.Txn {
+		return &txntest.Txn{Type: "appl", Sender: sender, ApplicationID: app, OnCompletion: oc, Accounts: accounts,
+			ApplicationArgs: [][]byte{{1}}, Boxes: []transactions.BoxRef{{Name: []byte("b")}}}
+	}
+	dl.txn(call(addrs[3], transactions.OptInOC))
+	for i := 0; i < 40; i++ {
+		r := l.Latest() + 1
+		dl.fullBlock(
+			&txntest.Txn{Type: "pay", Sender: addrs[3], Receiver: addrs[4], Amount: 0}, // a zero-amount payment changes no balance but fees
+			&txntest.Txn{Type: "axfer", Sender: addrs[0], AssetReceiver: addrs[1], XferAsset: asa, AssetAmount: uint64(r)},
+			call(addrs[2], transactions.NoOpOC, addrs[5]),
+		)
+	}
+	dl.txn(&txntest.Txn{Type: "axfer", Sender: addrs[1], AssetReceiver: addrs[0], AssetCloseTo: addrs[0], XferAsset: asa})
+	optOutRound := l.Latest()
+	dl.txn(call(addrs[3], transactions.CloseOutOC))
+	lastTxnRound := l.Latest()
+	// empty blocks push the last transactions out of the trackers' window
+	// and into the store
+	for range 8 {
+		dl.fullBlock()
+	}
+	commitRoundLookback(4, l)
+	h := l.history.store
+	last, ok := h.Last()
+	require.True(t, ok)
+	require.GreaterOrEqual(t, basics.Round(last), lastTxnRound)
+	require.GreaterOrEqual(t, len(h.(*timetravel.Ranges).Sealed()), 2)
+
+	locationsOf := func(prefix []byte) []timetravel.Location {
+		var out []timetravel.Location
+		require.NoError(t, h.IndexScan(prefix, nil, false, func(key, val []byte) bool {
+			loc, err := timetravel.LocationOf(key)
+			require.NoError(t, err)
+			out = append(out, loc)
+			return true
+		}))
+		return out
+	}
+	// every transaction of every committed block, by ID and by sender
+	var checked int
+	for r := basics.Round(1); r <= l.trackers.getDbRound(); r++ {
+		blk, err := l.Block(r)
+		require.NoError(t, err)
+		payset, err := blk.DecodePaysetFlat()
+		require.NoError(t, err)
+		for i, stxn := range payset {
+			loc := timetravel.Location{Round: r, Intra: uint32(i)}
+			require.Equal(t, []timetravel.Location{loc}, locationsOf(timetravel.TxidPrefix(stxn.ID())), "txn %d of round %d", i, r)
+			require.Contains(t, locationsOf(timetravel.AddressPrefix(stxn.Txn.Sender)), loc)
+			checked++
+		}
+	}
+	require.Greater(t, checked, 100)
+	// the zero-amount payments name addrs[4] as receiver in every one of the 40 rounds
+	var received int
+	require.NoError(t, h.IndexScan(timetravel.AddressPrefix(addrs[4]), nil, true, func(key, val []byte) bool {
+		v, err := timetravel.DecodeLocationValue(val)
+		require.NoError(t, err)
+		if v.Roles&timetravel.RoleReceiver != 0 {
+			received++
+		}
+		return true
+	}))
+	require.Equal(t, 40, received)
+	// addrs[5] is only ever named in the app calls' accounts
+	require.Len(t, locationsOf(timetravel.AddressPrefix(addrs[5])), 40)
+	// the asset's transactions include its creation
+	assetLocs := locationsOf(timetravel.AssetPrefix(asa))
+	require.Len(t, assetLocs, 43, "creation, opt-in, 40 transfers and the opt-out")
+
+	// lists: addrs[1] held the asset until the opt-out, which is in a later range
+	holders := map[basics.Address]bool{}
+	require.NoError(t, h.IndexScan(timetravel.HoldersPrefix(asa), nil, false, func(key, val []byte) bool {
+		a, err := timetravel.AddressOfListKey(key)
+		require.NoError(t, err)
+		holders[a] = timetravel.IsPresent(val)
+		return true
+	}))
+	require.Equal(t, map[basics.Address]bool{addrs[0]: true, addrs[1]: false}, holders)
+	locals := map[basics.Address]bool{}
+	require.NoError(t, h.IndexScan(timetravel.LocalsPrefix(app), nil, false, func(key, val []byte) bool {
+		a, err := timetravel.AddressOfListKey(key)
+		require.NoError(t, err)
+		locals[a] = timetravel.IsPresent(val)
+		return true
+	}))
+	require.Equal(t, map[basics.Address]bool{addrs[3]: false}, locals)
+	var named []uint64
+	require.NoError(t, h.IndexScan(timetravel.AssetNamePrefix("TimeTravelAsset"), nil, false, func(key, val []byte) bool {
+		id, err := timetravel.IDOfListKey(key)
+		require.NoError(t, err)
+		if timetravel.IsPresent(val) {
+			named = append(named, id)
+		}
+		return true
+	}))
+	require.Equal(t, []uint64{uint64(asa)}, named)
+	// the block's own encoding of the opt-out gives the ID clients know
+	optOutBlock, err := l.Block(optOutRound)
+	require.NoError(t, err)
+	optOutTxns, err := optOutBlock.DecodePaysetFlat()
+	require.NoError(t, err)
+	require.Len(t, optOutTxns, 1)
+	optOutLoc := locationsOf(timetravel.TxidPrefix(optOutTxns[0].ID()))
+	require.Equal(t, []timetravel.Location{{Round: optOutRound, Intra: 0}}, optOutLoc)
+	require.Contains(t, assetLocs, optOutLoc[0])
+}
+
 // TestTimeTravelAccountsAhead checks that a time travel ledger refuses to open
 // when its account DB is ahead of its block DB, instead of resetting the accounts.
 func TestTimeTravelAccountsAhead(t *testing.T) {
@@ -886,7 +1077,7 @@ func TestTimeTravelSkipsNoops(t *testing.T) {
 
 	hdr, err := l.BlockHdr(0)
 	require.NoError(t, err)
-	s := l.history.store
+	s := l.history.store.(*timetravel.Store)
 	for _, obj := range [][]byte{timetravel.TotalsKey, timetravel.AccountKey(hdr.RewardsPool)} {
 		var records, versions int
 		lo := append([]byte{'c'}, obj...)

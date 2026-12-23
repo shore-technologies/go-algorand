@@ -47,15 +47,18 @@ package timetravel
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/sstable"
+	"github.com/cockroachdb/pebble/v2/vfs"
 )
 
 const (
@@ -85,6 +88,9 @@ type Options struct {
 	Incremental bool
 	// CacheSize is the block cache size in bytes.
 	CacheSize int64
+	// Cache, if set, is used instead of a new cache of CacheSize: Ranges
+	// shares one cache between its stores. The caller keeps its reference.
+	Cache *pebble.Cache
 	// BlockSize is the sstable block size; larger compresses better.
 	BlockSize int
 	// Compression defaults to zstd.
@@ -95,6 +101,10 @@ type Options struct {
 	// AddRound skips when they repeat the stored state; 0 is the default
 	// (2^18, ~30 MB), negative stores every change.
 	DedupEntries int
+	// ReadOnly opens an existing, sealed store without writing to its
+	// directory: no WAL flush, no compaction, and AddRound fails. A sealed
+	// range on shared or read-only storage is opened this way.
+	ReadOnly bool
 }
 
 // Change is the new value of one object in a round.
@@ -111,7 +121,14 @@ type Store struct {
 	db          *pebble.DB
 	n           uint64
 	incremental bool
+	readOnly    bool
 	last        atomic.Int64 // -1 when empty
+
+	// before, if set, returns the state of an object just before this
+	// store's first round. Ranges sets it so that Versions compares a
+	// range's first record with the object's state in older ranges rather
+	// than with nothing.
+	before func(obj []byte) (val []byte, ok bool, err error)
 
 	writeMu sync.Mutex   // serializes AddRound and RemoveNoops
 	dedup   *lastWritten // nil: store every change; guarded by writeMu
@@ -125,6 +142,9 @@ var commitBatch = func(b *pebble.Batch) error { return b.Commit(pebble.NoSync) }
 
 // ErrClosed is returned by operations on a closed store.
 var ErrClosed = errors.New("timetravel: store closed")
+
+// ErrReadOnly is returned by writes to a store opened with Options.ReadOnly.
+var ErrReadOnly = errors.New("timetravel: store is read-only")
 
 func (s *Store) acquire() error {
 	s.closeMu.RLock()
@@ -152,8 +172,11 @@ func Open(dir string, o Options) (*Store, error) {
 	if o.Logger == nil {
 		o.Logger = quietLogger{}
 	}
-	cache := pebble.NewCache(o.CacheSize)
-	defer cache.Unref()
+	cache := o.Cache
+	if cache == nil {
+		cache = pebble.NewCache(o.CacheSize)
+		defer cache.Unref()
+	}
 	opts := &pebble.Options{
 		Cache:                      cache,
 		MemTableSize:               64 << 20,
@@ -164,6 +187,7 @@ func Open(dir string, o Options) (*Store, error) {
 		FormatMajorVersion:         pebble.FormatNewest,
 		MaxOpenFiles:               4096,
 		Logger:                     o.Logger,
+		ReadOnly:                   o.ReadOnly,
 	}
 	for i := range opts.Levels {
 		l := &opts.Levels[i]
@@ -172,15 +196,25 @@ func Open(dir string, o Options) (*Store, error) {
 		l.Compression = func() *sstable.CompressionProfile { return o.Compression }
 	}
 	opts.TargetFileSizes[0] = 64 << 20
+	if o.ReadOnly {
+		// Pebble creates and locks a LOCK file even when read-only. A sealed
+		// store lives on storage nobody writes, possibly a read-only mount
+		// read by several processes, so skip the lock.
+		opts.FS = unlockedFS{vfs.Default}
+	}
 	opts.EnsureDefaults()
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, n: o.CheckpointInterval, incremental: o.Incremental, dedup: newLastWritten(o.DedupEntries)}
+	s := &Store{db: db, n: o.CheckpointInterval, incremental: o.Incremental, dedup: newLastWritten(o.DedupEntries), readOnly: o.ReadOnly}
 	s.last.Store(-1)
 	v, closer, err := db.Get(keyMeta)
 	if errors.Is(err, pebble.ErrNotFound) {
+		if o.ReadOnly {
+			db.Close()
+			return nil, fmt.Errorf("timetravel: %s is empty, not a sealed store", dir)
+		}
 		return s, nil
 	}
 	if err != nil {
@@ -197,6 +231,11 @@ func Open(dir string, o Options) (*Store, error) {
 	s.incremental = v[16] == 1
 	return s, nil
 }
+
+// unlockedFS is the default filesystem without the directory lock.
+type unlockedFS struct{ vfs.FS }
+
+func (unlockedFS) Lock(string) (io.Closer, error) { return io.NopCloser(nil), nil }
 
 type quietLogger struct{}
 
@@ -230,6 +269,9 @@ func (s *Store) Sync() error {
 		return err
 	}
 	defer s.closeMu.RUnlock()
+	if s.readOnly {
+		return nil // nothing was written
+	}
 	return s.db.LogData(nil, pebble.Sync)
 }
 
@@ -250,10 +292,21 @@ func verKey(pfx byte, obj []byte, rnd uint64) []byte {
 // dedup cache knows repeat their object's stored state are not stored; the
 // round's digest covers all of them. AddRound does not modify changes.
 func (s *Store) AddRound(rnd uint64, changes []Change, hdr []byte, expired *uint64) error {
+	return s.AddIndexedRound(rnd, changes, nil, hdr, expired)
+}
+
+// AddIndexedRound is AddRound that also writes the round's lookup index
+// entries (IndexChanges) in the same batch, so the state and the index of a
+// round are stored together or not at all. Index entries are plain keys
+// under the index prefix, set or deleted as given, not versioned.
+func (s *Store) AddIndexedRound(rnd uint64, changes, index []Change, hdr []byte, expired *uint64) error {
 	if err := s.acquire(); err != nil {
 		return err
 	}
 	defer s.closeMu.RUnlock()
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	last, ok := s.Last()
@@ -293,6 +346,18 @@ func (s *Store) AddRound(rnd uint64, changes []Change, hdr []byte, expired *uint
 	// the header record also carries the round's ChangesDigest
 	if err := b.Set(binary.BigEndian.AppendUint64([]byte{pfxHeader}, rnd), append(ChangesDigest(changes), hdr...), nil); err != nil {
 		return err
+	}
+	for _, e := range index {
+		if !IsIndexKey(e.Key) {
+			return fmt.Errorf("timetravel: index entry %x is outside the index keyspace", e.Key)
+		}
+		if e.Deleted {
+			if err := b.Delete(e.Key, nil); err != nil {
+				return err
+			}
+		} else if err := b.Set(e.Key, e.Value, nil); err != nil {
+			return err
+		}
 	}
 	if expired != nil {
 		if err := b.Set(binary.BigEndian.AppendUint64([]byte{pfxExpired}, rnd), binary.AppendUvarint(nil, *expired), nil); err != nil {
@@ -416,6 +481,9 @@ func (s *Store) RemoveNoops(ctx context.Context, progress func(scanned, removed 
 		return 0, err
 	}
 	defer s.closeMu.RUnlock()
+	if s.readOnly {
+		return 0, ErrReadOnly
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if s.n != 1 {
@@ -505,6 +573,9 @@ func (s *Store) CompactCheckpoints(ctx context.Context) error {
 		return err
 	}
 	defer s.closeMu.RUnlock()
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	return s.db.Compact(ctx, []byte{pfxCheckpoint}, []byte{pfxCheckpoint + 1}, true)
 }
 
@@ -553,34 +624,160 @@ func (s *Store) Get(obj []byte, rnd uint64) ([]byte, bool, error) {
 }
 
 func (s *Store) get(obj []byte, rnd uint64) (val []byte, ok bool, err error) {
+	val, ok, _, err = s.lookup(obj, rnd)
+	return
+}
+
+// Lookup is Get that also reports whether the store holds any record of obj
+// at or before rnd. A store that starts after an object's creation has no
+// record of it until it changes again: found false then means "ask an
+// older store", not "did not exist".
+func (s *Store) Lookup(obj []byte, rnd uint64) (val []byte, ok, found bool, err error) {
+	if err := s.acquire(); err != nil {
+		return nil, false, false, err
+	}
+	defer s.closeMu.RUnlock()
+	return s.lookup(obj, rnd)
+}
+
+func (s *Store) lookup(obj []byte, rnd uint64) (val []byte, ok, found bool, err error) {
 	c := rnd - rnd%s.n
-	val, ok, err = s.checkpointValue(obj, c)
-	if err != nil || rnd == c {
+	rec, found, err := s.latest(pfxCheckpoint, obj, 0, c)
+	if err != nil {
+		return nil, false, false, err
+	}
+	if found {
+		if val, ok, err = applyRecord(nil, false, rec); err != nil {
+			return nil, false, false, err
+		}
+	}
+	if rnd == c {
 		return
 	}
 	if !s.incremental {
-		rec, found, err := s.latest(pfxPatch, obj, c+1, rnd)
-		if err != nil || !found {
-			return val, ok, err
+		rec, patched, err := s.latest(pfxPatch, obj, c+1, rnd)
+		if err != nil || !patched {
+			return val, ok, found, err
 		}
-		return applyRecord(val, ok, rec)
+		val, ok, err = applyRecord(val, ok, rec)
+		return val, ok, true, err
 	}
 	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: verKey(pfxPatch, obj, c+1), UpperBound: verKey(pfxPatch, obj, rnd+1)})
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	defer it.Close()
 	for it.First(); it.Valid(); it.Next() {
+		found = true
 		rec := it.Value()
 		if len(rec) > 0 && rec[0] == recFull {
 			// a full record's value is the record, which Next may overwrite
 			rec = append([]byte(nil), rec...)
 		}
 		if val, ok, err = applyRecord(val, ok, rec); err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 	}
-	return val, ok, it.Error()
+	return val, ok, found, it.Error()
+}
+
+// IndexGet returns the value of one lookup index key.
+func (s *Store) IndexGet(key []byte) ([]byte, bool, error) {
+	if err := s.acquire(); err != nil {
+		return nil, false, err
+	}
+	defer s.closeMu.RUnlock()
+	v, closer, err := s.db.Get(key)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer closer.Close()
+	return append([]byte(nil), v...), true, nil
+}
+
+// IndexScan calls fn for every lookup index key with the given prefix, in
+// key order (reverse if desc), starting after key after (before it if desc)
+// when after is not nil. fn owns key and val. The scan stops when fn
+// returns false.
+func (s *Store) IndexScan(prefix, after []byte, desc bool, fn func(key, val []byte) bool) error {
+	it, err := s.indexIter(prefix, after, desc)
+	if err != nil {
+		return err
+	}
+	defer it.close()
+	for it.key != nil {
+		if !fn(it.key, it.val) {
+			return nil
+		}
+		it.next()
+	}
+	return it.err
+}
+
+// indexIter is a pull iterator over index keys with a prefix. It holds the
+// store open until close.
+type indexIter struct {
+	s    *Store
+	it   *pebble.Iterator
+	desc bool
+	key  []byte // nil when exhausted
+	val  []byte
+	err  error
+}
+
+func (s *Store) indexIter(prefix, after []byte, desc bool) (*indexIter, error) {
+	if err := s.acquire(); err != nil {
+		return nil, err
+	}
+	lower, upper := indexBounds(prefix, after, desc)
+	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: upper})
+	if err != nil {
+		s.closeMu.RUnlock()
+		return nil, err
+	}
+	ii := &indexIter{s: s, it: it, desc: desc}
+	if desc {
+		it.Last()
+	} else {
+		it.First()
+	}
+	ii.load()
+	return ii, nil
+}
+
+func (ii *indexIter) load() {
+	if !ii.it.Valid() {
+		ii.key, ii.val, ii.err = nil, nil, ii.it.Error()
+		return
+	}
+	ii.key = append([]byte(nil), ii.it.Key()...)
+	ii.val = append([]byte(nil), ii.it.Value()...)
+}
+
+func (ii *indexIter) next() {
+	if ii.desc {
+		ii.it.Prev()
+	} else {
+		ii.it.Next()
+	}
+	ii.load()
+}
+
+func (ii *indexIter) close() {
+	ii.it.Close()
+	ii.s.closeMu.RUnlock()
+}
+
+// stateBefore returns the state of obj just before this store's history:
+// what the before hook says, or absent.
+func (s *Store) stateBefore(obj []byte) ([]byte, bool, error) {
+	if s.before == nil {
+		return nil, false, nil
+	}
+	return s.before(obj)
 }
 
 // Header returns the encoded block header of round rnd.
@@ -764,6 +961,9 @@ func (s *Store) fullVersions(obj []byte, lo, hi uint64, desc bool, fn func(rnd u
 			}
 			valid = it.Next()
 		} else {
+			if prev, prevOK, err = s.stateBefore(obj); err != nil {
+				return err
+			}
 			valid = it.SeekGE(verKey(pfxCheckpoint, obj, lo))
 		}
 		for ; valid; valid = it.Next() {
@@ -788,8 +988,16 @@ func (s *Store) fullVersions(obj []byte, lo, hi uint64, desc bool, fn func(rnd u
 			if err := it.Error(); err != nil {
 				return err
 			}
-			if have && candOK { // the first record ever is a version unless it is a tombstone
-				fn(candRnd, cand, true)
+			if have {
+				// the store's first record is a version unless it repeats the
+				// state before the store: absent, so a tombstone is no version
+				prev, prevOK, err := s.stateBefore(obj)
+				if err != nil {
+					return err
+				}
+				if !sameState(prev, prevOK, cand, candOK) {
+					fn(candRnd, cand, candOK)
+				}
 			}
 			return nil
 		}
@@ -830,11 +1038,22 @@ func (s *Store) patchedVersions(obj []byte, lo, hi uint64, desc bool, fn func(rn
 		k := its[i].Key()
 		return binary.BigEndian.Uint64(k[len(k)-8:])
 	}
+	// stateAt is the state just before round rnd: in this store, or before it.
+	stateAt := func(rnd uint64) ([]byte, bool, error) {
+		if rnd == 0 {
+			return nil, false, nil
+		}
+		v, ok, found, err := s.lookup(obj, rnd-1)
+		if err != nil || found {
+			return v, ok, err
+		}
+		return s.stateBefore(obj)
+	}
 	var prev []byte
 	var prevOK bool
-	if !desc && lo > 0 {
+	if !desc {
 		var err error
-		if prev, prevOK, err = s.get(obj, lo-1); err != nil {
+		if prev, prevOK, err = stateAt(lo); err != nil {
 			return err
 		}
 	}
@@ -855,11 +1074,8 @@ func (s *Store) patchedVersions(obj []byte, lo, hi uint64, desc bool, fn func(rn
 			return err
 		}
 		if desc {
-			prev, prevOK = nil, false
-			if rnd > 0 {
-				if prev, prevOK, err = s.get(obj, rnd-1); err != nil {
-					return err
-				}
+			if prev, prevOK, err = stateAt(rnd); err != nil {
+				return err
 			}
 		}
 		if !sameState(prev, prevOK, v, ok) && !fn(rnd, v, ok) {
@@ -914,6 +1130,64 @@ func (oi *objIter) next() {
 }
 
 func (oi *objIter) close() { oi.it.Close() }
+
+// distinctIter yields the distinct objects of both versioned keyspaces, in
+// key order: the pull form of distinct. It holds the store open until
+// close.
+type distinctIter struct {
+	s    *Store
+	c, p *objIter
+	obj  []byte // nil when exhausted
+	err  error
+}
+
+func (s *Store) distinctObjects(prefix, after []byte) (*distinctIter, error) {
+	if err := s.acquire(); err != nil {
+		return nil, err
+	}
+	cIt, err := s.objects(pfxCheckpoint, prefix, after)
+	if err != nil {
+		s.closeMu.RUnlock()
+		return nil, err
+	}
+	pIt, err := s.objects(pfxPatch, prefix, after)
+	if err != nil {
+		cIt.close()
+		s.closeMu.RUnlock()
+		return nil, err
+	}
+	di := &distinctIter{s: s, c: cIt, p: pIt}
+	di.load()
+	return di, nil
+}
+
+func (di *distinctIter) load() {
+	switch {
+	case di.c.obj == nil && di.p.obj == nil:
+		di.obj = nil
+		di.err = cmp.Or(di.c.err, di.p.err)
+	case di.p.obj == nil || (di.c.obj != nil && string(di.c.obj) < string(di.p.obj)):
+		di.obj = di.c.obj
+	default:
+		di.obj = di.p.obj
+	}
+}
+
+func (di *distinctIter) next() {
+	if di.c.obj != nil && string(di.c.obj) == string(di.obj) {
+		di.c.next()
+	}
+	if di.p.obj != nil && string(di.p.obj) == string(di.obj) {
+		di.p.next()
+	}
+	di.load()
+}
+
+func (di *distinctIter) close() {
+	di.c.close()
+	di.p.close()
+	di.s.closeMu.RUnlock()
+}
 
 // prefixEnd returns the smallest key greater than every key starting with p.
 func prefixEnd(p []byte) []byte {

@@ -3097,7 +3097,10 @@ func TestVotersDeferredByCaller(t *testing.T) {
 			}
 			require.NoError(t, l.AddBlock(blk, agreement.Certificate{}))
 		}
+		// The trackers commit on their own schedule: without a flush, how many
+		// trees were dropped by now depends on the load of the machine.
 		l.WaitForCommit(l.Latest())
+		triggerTrackerFlush(t, l)
 	}
 	voters := func(l *Ledger) map[basics.Round]*ledgercore.VotersForRound {
 		l.acctsOnline.voters.votersMu.RLock()

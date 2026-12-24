@@ -538,6 +538,29 @@ func (l *Ledger) VotersForStateProof(rnd basics.Round) (*ledgercore.VotersForRou
 	return l.acctsOnline.voters.VotersForStateProof(rnd)
 }
 
+// DeferStateProofVoters makes the ledger put off loading the state proof
+// voters of the blocks it is given from now on, until
+// LoadDeferredStateProofVoters, and reports whether it does: not while a
+// voters commit listener is registered. It is for a caller that adds many
+// blocks it does not validate, as a replay from a block archive does: nothing
+// reads the voters of those rounds, most are dropped again once their state
+// proofs are confirmed, and loading each one races the commits of the blocks
+// that follow. While loads are deferred VotersForStateProof waits for a round
+// whose voters are deferred, and a block that needs them cannot be validated.
+func (l *Ledger) DeferStateProofVoters() bool {
+	l.trackerMu.RLock()
+	defer l.trackerMu.RUnlock()
+	return l.acctsOnline.voters.deferLoads()
+}
+
+// LoadDeferredStateProofVoters ends what DeferStateProofVoters started and
+// loads the voters that are still needed.
+func (l *Ledger) LoadDeferredStateProofVoters() {
+	l.trackerMu.RLock()
+	defer l.trackerMu.RUnlock()
+	l.acctsOnline.voters.loadDeferred()
+}
+
 // GetStateProofVerificationContext returns the data required to verify the state proof whose last attested round is
 // stateProofLastAttestedRound.
 func (l *Ledger) GetStateProofVerificationContext(stateProofLastAttestedRound basics.Round) (*ledgercore.StateProofVerificationContext, error) {

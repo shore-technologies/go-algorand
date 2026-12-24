@@ -3072,6 +3072,65 @@ func TestVotersReloadFromDisk(t *testing.T) {
 // TestVotersDeferredDuringReplay checks that a long replay loads only the state
 // proof voters still needed when it ends, and that they match the ones loaded
 // while the blocks were added.
+// TestVotersDeferredByCaller adds eight state proof intervals of blocks to two
+// ledgers, one of them between DeferStateProofVoters and
+// LoadDeferredStateProofVoters: no voters are read while the loads are
+// deferred, and afterwards both ledgers hold the same voters.
+func TestVotersDeferredByCaller(t *testing.T) {
+	partitiontest.PartitionTest(t)
+
+	proto := config.Consensus[protocol.ConsensusCurrentVersion]
+	genesisInitState, _ := ledgertesting.GenerateInitState(t, protocol.ConsensusCurrentVersion, 100)
+	cfg := config.GetDefaultLocal()
+	open := func(name string) *Ledger {
+		l, err := OpenLedger(logging.TestingLog(t), filepath.Join(t.TempDir(), name), false, genesisInitState, cfg)
+		require.NoError(t, err)
+		return l
+	}
+	addBlocks := func(l *Ledger) {
+		blk := genesisInitState.Block
+		for blk.Round() < basics.Round(8*proto.StateProofInterval) {
+			blk.BlockHeader.Round++
+			next := max(2, uint64(blk.Round())/proto.StateProofInterval) * proto.StateProofInterval
+			blk.BlockHeader.StateProofTracking = map[protocol.StateProofType]bookkeeping.StateProofTrackingData{
+				protocol.StateProofBasic: {StateProofNextRound: basics.Round(next)},
+			}
+			require.NoError(t, l.AddBlock(blk, agreement.Certificate{}))
+		}
+		l.WaitForCommit(l.Latest())
+	}
+	voters := func(l *Ledger) map[basics.Round]*ledgercore.VotersForRound {
+		l.acctsOnline.voters.votersMu.RLock()
+		defer l.acctsOnline.voters.votersMu.RUnlock()
+		return maps.Clone(l.acctsOnline.voters.votersForRoundCache)
+	}
+
+	reference := open("reference")
+	defer reference.Close()
+	addBlocks(reference)
+	expected := voters(reference)
+	require.NotEmpty(t, expected)
+	require.Less(t, len(expected), 8)
+	for _, v := range expected {
+		require.NoError(t, v.Wait())
+	}
+
+	l := open("deferred")
+	defer l.Close()
+	queries := ledgerAccountsOnlineTopCount.GetUint64Value()
+	require.True(t, l.DeferStateProofVoters())
+	addBlocks(l)
+	require.Equal(t, queries, ledgerAccountsOnlineTopCount.GetUint64Value())
+	l.LoadDeferredStateProofVoters()
+	actual := voters(l)
+	for _, v := range actual {
+		require.NoError(t, v.Wait())
+	}
+	verifyVotersContent(t, expected, actual)
+	// one query per tree still needed, none for the trees dropped on the way
+	require.Equal(t, uint64(len(expected)), ledgerAccountsOnlineTopCount.GetUint64Value()-queries)
+}
+
 func TestVotersDeferredDuringReplay(t *testing.T) {
 	partitiontest.PartitionTest(t)
 
